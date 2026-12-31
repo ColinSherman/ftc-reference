@@ -6,6 +6,11 @@ export interface Tracked<T> {
   result: FetchResult<T>;
   /** Persist sync_state. Call only after the data has been written, so a failed write is retried. */
   commit: () => D1PreparedStatement;
+  /**
+   * Soft endpoint returned 403/404/5xx and was treated as no data. Distinct from a 200 with an
+   * empty payload: callers that need the result must not settle as if the fetch succeeded.
+   */
+  softFailed: boolean;
 }
 
 /**
@@ -40,6 +45,7 @@ export async function trackedGet<T>(
     console.warn(`soft-fail ${key}: ${e.httpStatus}`);
     return {
       result: { status: "ok", data: null, lastModified: null, body: "" },
+      softFailed: true,
       commit: () =>
         env.DB.prepare(
           "INSERT INTO sync_state (key, last_checked_at, fail_count) VALUES (?1, ?2, 1) " +
@@ -54,6 +60,7 @@ export async function trackedGet<T>(
     const lastModified = result.lastModified;
     return {
       result: { status: "not_modified" },
+      softFailed: false,
       commit: () =>
         env.DB.prepare(
           "INSERT INTO sync_state (key, last_modified, last_checked_at) VALUES (?1, ?2, ?3) " +
@@ -74,7 +81,7 @@ export async function trackedGet<T>(
           "INSERT INTO sync_state (key, last_modified, last_checked_at, last_changed_at, body_hash) VALUES (?1, ?2, ?3, ?3, ?4) " +
             "ON CONFLICT (key) DO UPDATE SET last_modified = ?2, last_checked_at = ?3, last_changed_at = ?3, fail_count = 0, body_hash = ?4",
         ).bind(key, result.lastModified, now, hash);
-  return { result, commit };
+  return { result, commit, softFailed: false };
 }
 
 /** Short content hash (128 bits of SHA-256, hex); null for an empty body. */

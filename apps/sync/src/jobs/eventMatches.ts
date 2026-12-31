@@ -11,7 +11,7 @@ import { type ApiScore, correctionFor, getSeason, scoreColumns } from "@ftcref/s
 import type { Env } from "../env";
 import { changed, dataOf, type Tracked, trackedGet } from "../tracked";
 import { recomputeEventStats } from "./eventStats";
-import { eventCountsStatement } from "./events";
+import { eventCountsStatement, isInvalidEvent, markRemoved } from "./events";
 import { teamStatements } from "./teams";
 
 const LEVEL: Record<TournamentLevel, string> = {
@@ -41,10 +41,26 @@ const matchKey = (level: string, series: number, num: number) => `${level}|${ser
  * Sync one event's schedule, results, score details, rankings, team list and alliances, for any season.
  * Cheap path: if both hybrid schedules return 304, nothing else is fetched.
  *
+ * Scores and rankings are required for results. A soft-fail there must not commit the hybrid
+ * schedule Last-Modified/body hash, or the next poll 304s and never asks for scores again. The job
+ * also throws so backfill repair (which only retries thrown jobs) picks the event up. A 200 with
+ * no scores yet is a real empty payload and is allowed to settle.
+ *
  * Remote events (2020–21) have one team per match and every team plays "Q1", "Q2"…; we store the team
  * number in `series` so (level, series, match_number) stays unique.
  */
 export async function syncEventMatches(env: Env, api: FtcApi, season: number, code: string, force = false) {
+  try {
+    return await syncEventMatchesOrThrow(env, api, season, code, force);
+  } catch (e) {
+    // FIRST dropped the event: retrying can't help, so flag it (planners then skip it) and stop.
+    if (!isInvalidEvent(e)) throw e;
+    await markRemoved(env.DB, season, code);
+    return { changed: false, rows: 0 };
+  }
+}
+
+async function syncEventMatchesOrThrow(env: Env, api: FtcApi, season: number, code: string, force: boolean) {
   const desc = getSeason(season);
   const ev = await env.DB.prepare("SELECT remote FROM events WHERE season = ? AND code = ?")
     .bind(season, code)
@@ -136,6 +152,10 @@ export async function syncEventMatches(env: Env, api: FtcApi, season: number, co
     .bind(season, code)
     .all<{ id: number; level: string; series: number; match_number: number }>();
   const idByKey = new Map(ids.results.map((r) => [matchKey(r.level, r.series, r.match_number), r.id]));
+  // A 304 or a soft-failed playoff fetch leaves `data` empty; that is not an empty schedule.
+  const qualSched = hybridSchedule(qualH);
+  const playSched = remote ? null : hybridSchedule(playH);
+  const dropMatchIds = droppedMatchIds(ids.results, qualSched, playSched, seriesOf);
 
   const teamStmts: D1PreparedStatement[] = [];
   for (const m of hybrid) {
@@ -188,7 +208,11 @@ export async function syncEventMatches(env: Env, api: FtcApi, season: number, co
     }
   }
 
-  const eventTeams = dataOf(teams)?.teams ?? [];
+  const teamList = dataOf(teams)?.teams;
+  const eventTeams = teamList ?? [];
+  // Soft-fail / 304 / empty list: keep the roster. A real withdrawal still leaves the other teams.
+  const rosterNums =
+    Array.isArray(teamList) && teamList.length > 0 ? teamList.map((t) => t.teamNumber) : null;
   await runBatched(env.DB, [
     ...teamStmts,
     // Each score row carries ~1–3 KB of JSON; one row per statement keeps statements small.
@@ -221,6 +245,15 @@ export async function syncEventMatches(env: Env, api: FtcApi, season: number, co
       eventTeams.map((t) => ({ season, event_code: code, team: t.teamNumber })),
       ["season", "event_code", "team"],
     ),
+    ...droppedMatchStatements(env.DB, season, code, dropMatchIds),
+    ...(rosterNums
+      ? [
+          env.DB.prepare(
+            `DELETE FROM event_teams WHERE season = ? AND event_code = ?
+               AND team NOT IN (SELECT value FROM json_each(?))`,
+          ).bind(season, code, JSON.stringify(rosterNums)),
+        ]
+      : []),
     eventCountsStatement(env.DB, season, code),
   ]);
   rows += scoreRows.length + eventTeams.length;
@@ -270,10 +303,73 @@ export async function syncEventMatches(env: Env, api: FtcApi, season: number, co
   );
 
   rows += await recomputeEventStats(env.DB, season, code, remote);
+  // Soft-failed scores/rankings look like "ok, no data". Committing the hybrid schedule would freeze
+  // that miss until the schedule itself changes; leave those keys uncommitted so the next poll
+  // re-fetches even if the schedule 304s. Other endpoints can still record their own state.
+  const resultsSoftFailed = qualS.softFailed || !!playS?.softFailed || ranks.softFailed;
+  const toCommit = resultsSoftFailed ? tracked.filter((t) => t !== qualH && t !== playH) : tracked;
   // Only now is it safe to remember Last-Modified values.
-  await env.DB.batch(tracked.map((t) => t.commit()));
+  if (toCommit.length) await env.DB.batch(toCommit.map((t) => t.commit()));
   await bumpVersion(env, `event:${season}:${code}`);
+  if (resultsSoftFailed) {
+    throw new Error(`${season}/${code}: scores or rankings soft-failed; will retry`);
+  }
   return { changed: true, rows };
+}
+
+/** Successful hybrid body, or null when the fetch was a 304 / soft-fail / unreadable payload. */
+function hybridSchedule(t: Tracked<{ schedule: ApiHybridMatch[] }> | null): ApiHybridMatch[] | null {
+  if (t?.result.status !== "ok" || t.result.data == null) return null;
+  return Array.isArray(t.result.data.schedule) ? t.result.data.schedule : null;
+}
+
+/**
+ * Match ids at this event that a successful hybrid payload no longer lists.
+ * Quals are judged only against the qual schedule, playoffs only against the playoff schedule,
+ * so one missing slice cannot delete the other.
+ */
+export function droppedMatchIds(
+  held: { id: number; level: string; series: number; match_number: number }[],
+  qualSched: ApiHybridMatch[] | null,
+  playSched: ApiHybridMatch[] | null,
+  seriesOf: (m: ApiHybridMatch) => number,
+): number[] {
+  const keysOf = (schedule: ApiHybridMatch[]) =>
+    new Set(schedule.map((m) => matchKey(LEVEL[m.tournamentLevel] ?? "O", seriesOf(m), m.matchNumber)));
+  const qualKeys = qualSched ? keysOf(qualSched) : null;
+  const playKeys = playSched ? keysOf(playSched) : null;
+  return held
+    .filter((r) => {
+      const key = matchKey(r.level, r.series, r.match_number);
+      if (r.level === "Q") return qualKeys != null && !qualKeys.has(key);
+      return playKeys != null && !playKeys.has(key);
+    })
+    .map((r) => r.id);
+}
+
+/**
+ * Drop matches FIRST no longer lists. `match_teams` / `match_scores` / `videos` reference
+ * `matches(id) ON DELETE CASCADE`, and `videos.match_id` is NOT NULL, so clips cannot be
+ * detached: they go with the match. Public video lists join `matches`, and the match page 404s.
+ */
+export function droppedMatchStatements(
+  db: D1Database,
+  season: number,
+  code: string,
+  ids: number[],
+): D1PreparedStatement[] {
+  if (ids.length === 0) return [];
+  const json = JSON.stringify(ids);
+  return [
+    db.prepare("DELETE FROM videos WHERE match_id IN (SELECT value FROM json_each(?))").bind(json),
+    db.prepare("DELETE FROM match_scores WHERE match_id IN (SELECT value FROM json_each(?))").bind(json),
+    db.prepare("DELETE FROM match_teams WHERE match_id IN (SELECT value FROM json_each(?))").bind(json),
+    db
+      .prepare(
+        "DELETE FROM matches WHERE season = ? AND event_code = ? AND id IN (SELECT value FROM json_each(?))",
+      )
+      .bind(season, code, json),
+  ];
 }
 
 /** Team numbers sometimes arrive wrapped in an object; accept either shape. */
