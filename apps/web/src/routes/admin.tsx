@@ -248,20 +248,26 @@ async function overview(c: AppContext) {
          AND kind NOT IN ('Kickoff','Workshop','DemoExhibition','VolunteerSignup','PracticeDay')`,
       )
       .bind(CURRENT_SEASON, today, today),
-    db.prepare(
-      "SELECT MAX(started_at) AS t FROM sync_runs WHERE job = 'eventMatches' AND target NOT LIKE '~%' AND error IS NULL",
-    ),
+    db
+      .prepare(
+        "SELECT MAX(started_at) AS t FROM sync_runs WHERE started_at > ? AND job = 'eventMatches' AND target NOT LIKE '~%' AND error IS NULL",
+      )
+      .bind(since24),
     db
       .prepare(
         `SELECT COUNT(*) AS jobs, SUM(requests) AS req, SUM(not_modified) AS nm, SUM(error IS NOT NULL) AS errs
          FROM sync_runs WHERE started_at > ? AND job IN ('events','teams','eventMatches','awards','leagues','leagueMembers')`,
       )
       .bind(since1),
-    db.prepare(
-      `SELECT started_at, job, target, substr(error, 1, 200) AS error FROM sync_runs
-       WHERE error IS NOT NULL AND job IN ('events','teams','eventMatches','awards','leagues','leagueMembers')
-       ORDER BY id DESC LIMIT 1`,
-    ),
+    // Bound + ORDER BY started_at so the time index walks newest-first and stops at LIMIT 1.
+    // ORDER BY id DESC would sort the whole window (or scan the table when nothing matches).
+    db
+      .prepare(
+        `SELECT started_at, job, target, substr(error, 1, 200) AS error FROM sync_runs
+         WHERE started_at > ? AND error IS NOT NULL AND job IN ${FTC_JOBS}
+         ORDER BY started_at DESC LIMIT 1`,
+      )
+      .bind(since24),
     db
       .prepare(
         "SELECT MAX(started_at) AS t FROM sync_runs WHERE started_at > ? AND job = 'teams' AND target NOT LIKE '~%'",
@@ -280,12 +286,16 @@ async function overview(c: AppContext) {
         "SELECT job, MAX(started_at) AS t FROM sync_runs WHERE started_at > ? AND job IN ('videoScan','streamAlign','avatars') GROUP BY job",
       )
       .bind(since7d),
-    db.prepare(
-      "SELECT started_at, rows_written, substr(error,1,200) AS error FROM sync_runs WHERE job = 'videoScan' ORDER BY id DESC LIMIT 1",
-    ),
-    db.prepare(
-      "SELECT started_at, rows_written, substr(error,1,200) AS error FROM sync_runs WHERE job = 'streamAlign' ORDER BY id DESC LIMIT 1",
-    ),
+    db
+      .prepare(
+        "SELECT started_at, rows_written, substr(error,1,200) AS error FROM sync_runs WHERE started_at > ? AND job = 'videoScan' ORDER BY started_at DESC LIMIT 1",
+      )
+      .bind(since7d),
+    db
+      .prepare(
+        "SELECT started_at, rows_written, substr(error,1,200) AS error FROM sync_runs WHERE started_at > ? AND job = 'streamAlign' ORDER BY started_at DESC LIMIT 1",
+      )
+      .bind(since7d),
     db.prepare(
       `SELECT COUNT(*) AS attempted, SUM(last_changed_at IS NOT NULL) AS ok,
               (SELECT COUNT(*) FROM videos WHERE source = 'auto_align') AS matches
@@ -326,8 +336,8 @@ async function overview(c: AppContext) {
          WHERE error IS NOT NULL AND started_at > ? ORDER BY id DESC LIMIT 12`,
       )
       .bind(since24),
-    // Every sync_runs query here is bounded by started_at (the only index): the table holds two weeks
-    // of runs, and a slow admin query holds up D1 for the public pages too.
+    // Every sync_runs query here is bounded by started_at (sync_runs_by_time): the table holds two
+    // weeks of runs, and a slow admin query holds up D1 for the public pages too.
     db
       .prepare(
         `SELECT MAX(started_at) AS t FROM sync_runs
@@ -865,7 +875,8 @@ adminRoutes.get("/admin/runs", async (c) => {
   }
   if (errorsOnly) where.push("error IS NOT NULL");
   if (bulk === "live") where.push("(target IS NULL OR target NOT LIKE '~%')");
-  if (bulk === "backfill") where.push("target LIKE '~%'");
+  // Range, not LIKE: sync_runs_by_target can seek '~…' prefixes. LIKE '~%' scanned the log.
+  if (bulk === "backfill") where.push("target >= '~' AND target < '~~'");
   const [runsR, jobsR] = await c.env.DB.batch([
     c.env.DB.prepare(
       `SELECT * FROM sync_runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id DESC LIMIT 200`,

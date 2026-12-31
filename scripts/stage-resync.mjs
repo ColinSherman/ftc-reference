@@ -25,6 +25,8 @@ if (!base || !token) {
   );
   process.exit(0);
 }
+// POST /admin/sync-event enqueues eventTeams + eventMatches + awards; wait on the latter two.
+const RESYNC_JOBS = ["eventMatches", "awards"];
 const since = new Date().toISOString();
 const pending = new Set();
 for (const e of events) {
@@ -34,8 +36,10 @@ for (const e of events) {
     headers: { Authorization: `Bearer ${token}` },
   });
   console.log(`${e}: ${res.status} ${await res.text()}`);
-  if (res.ok) pending.add(`${season}/${code.toUpperCase()}`);
-  else process.exitCode = 1;
+  if (res.ok) {
+    const target = `${season}/${code.toUpperCase()}`;
+    for (const job of RESYNC_JOBS) pending.add(`${target}|${job}`);
+  } else process.exitCode = 1;
 }
 
 const runsSince = () =>
@@ -50,8 +54,8 @@ const runsSince = () =>
         "staging",
         "--json",
         "--command",
-        `SELECT target, requests, rows_written, ms, error FROM sync_runs
-         WHERE job = 'eventMatches' AND started_at >= '${since}' ORDER BY started_at`,
+        `SELECT job, target, requests, rows_written, ms, error FROM sync_runs
+         WHERE job IN ('eventMatches', 'awards') AND started_at >= '${since}' ORDER BY started_at`,
       ],
       { quiet: true },
     ),
@@ -64,16 +68,18 @@ while (pending.size && Date.now() < deadline) {
   await new Promise((r) => setTimeout(r, 10_000));
   const runs = runsSince();
   for (const r of runs.slice(seen)) {
-    if (!pending.has(r.target)) continue;
+    const key = `${r.target}|${r.job}`;
+    if (!pending.has(key)) continue;
     console.log(
-      `${r.target}: ${r.error ? `FAILED: ${r.error}` : "synced"} ` +
+      `${r.target} (${r.job}): ${r.error ? `FAILED: ${r.error}` : "synced"} ` +
         `(${r.requests} API requests, ${r.rows_written} rows, ${r.ms} ms)`,
     );
-    if (!r.error) pending.delete(r.target);
+    if (!r.error) pending.delete(key);
   }
   seen = runs.length;
 }
 for (const t of pending) {
-  console.log(`::error::${t}: no successful sync run within 5 minutes`);
+  const [target, job] = t.split("|");
+  console.log(`::error::${target}: no successful ${job} sync run within 5 minutes`);
   process.exitCode = 1;
 }

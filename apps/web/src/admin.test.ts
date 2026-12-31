@@ -129,3 +129,24 @@ describe("/videos/submit", () => {
     expect((await post(SESSION, "same-origin")).status).toBe(401);
   });
 });
+
+describe("/teams/:n/photos", () => {
+  it("refuses posts that aren't from a signed-in same-site session, before reading the form", async () => {
+    const post = (cookie: string | undefined, site: string) =>
+      app.request(
+        "/teams/4201/photos",
+        {
+          method: "POST",
+          headers: { "sec-fetch-site": site, ...(cookie ? { cookie } : {}) },
+          body: new URLSearchParams({ url: "https://imgur.com/AbC123x", season: "2025" }),
+        },
+        account(401).env,
+      );
+    expect((await post(SESSION, "cross-site")).status).toBe(403);
+    const signedOut = await post(undefined, "same-origin");
+    expect(signedOut.status).toBe(401);
+    expect(signedOut.headers.get("cache-control")).toBe("no-store");
+    expect(await signedOut.text()).toContain('href="/login"');
+    expect((await post(SESSION, "same-origin")).status).toBe(401);
+  });
+});

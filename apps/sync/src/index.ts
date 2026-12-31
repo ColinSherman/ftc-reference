@@ -237,6 +237,7 @@ export default {
         await enqueue(env, [
           { job: "eventTeams", season: s, code: code.toUpperCase(), force: true },
           { job: "eventMatches", season: s, code: code.toUpperCase(), force: true },
+          { job: "awards", season: s, code: code.toUpperCase(), force: true },
         ]);
         return Response.json({ enqueued: `${s}/${code}` });
       }

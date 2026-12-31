@@ -54,7 +54,7 @@ export async function advanceBackfill(env: Env, enqueueBulk: (m: SyncMessage[]) 
     const today = new Date().toISOString().slice(0, 10);
     const ph = NON_COMPETITION.map(() => "?").join(",");
     const { results } = await env.DB.prepare(
-      `SELECT code FROM events WHERE season = ? AND substr(date_start, 1, 10) <= ?
+      `SELECT code FROM events WHERE season = ? AND removed_at IS NULL AND substr(date_start, 1, 10) <= ?
        AND (kind IS NULL OR kind NOT IN (${ph})) ORDER BY date_start`,
     )
       .bind(season, today, ...NON_COMPETITION)
@@ -115,12 +115,29 @@ async function repairFailedEvents(env: Env, enqueueBulk: (m: SyncMessage[]) => P
   )
     .bind(MAX_REPAIRS_PER_EVENT + 5) // 5 = the queue's own attempts on the first pass
     .all<{ target: string }>();
-  const msgs: SyncMessage[] = results.flatMap(({ target }) => {
+  const parsed = results.flatMap(({ target }) => {
     const m = /^~(\d{4})\/([A-Z0-9]+)$/.exec(target);
-    return m
-      ? [{ job: "eventMatches" as const, season: Number(m[1]), code: m[2] as string, force: true }]
-      : [];
+    return m ? [{ season: Number(m[1]), code: m[2] as string }] : [];
   });
+  const msgs: SyncMessage[] = [];
+  const bySeason = new Map<number, string[]>();
+  for (const { season, code } of parsed) {
+    const codes = bySeason.get(season) ?? [];
+    codes.push(code);
+    bySeason.set(season, codes);
+  }
+  for (const [season, codes] of bySeason) {
+    const { results: live } = await env.DB.prepare(
+      `SELECT code FROM events WHERE season = ? AND removed_at IS NULL
+         AND code IN (SELECT value FROM json_each(?))`,
+    )
+      .bind(season, JSON.stringify(codes))
+      .all<{ code: string }>();
+    const keep = new Set(live.map((r) => r.code));
+    for (const code of codes) {
+      if (keep.has(code)) msgs.push({ job: "eventMatches", season, code, force: true });
+    }
+  }
   if (msgs.length) await enqueueBulk(msgs);
   await env.DB.prepare(
     "INSERT INTO sync_state (key, last_checked_at) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET last_checked_at = ?2",

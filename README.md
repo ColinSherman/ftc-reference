@@ -74,9 +74,14 @@ node scripts/mock-ftc-api.mjs                         # terminal 1
 pnpm dev:sync                                         # terminal 2 (:8787)
 pnpm dev:web                                          # terminal 3 (:8788); apps/web/.dev.vars DEV=1 bypasses the HTML cache
 pnpm dev:account                                      # terminal 4 (:8789), optional: /login then has a "Dev sign-in" button
-curl -X POST -H "Authorization: Bearer dev-admin-token" localhost:8787/admin/backfill
-curl -X POST -H "Authorization: Bearer dev-admin-token" "localhost:8787/admin/backfill?step=matches"
-curl "localhost:8787/__scheduled?cron=*+*+*+*+*"     # run the per-minute planner
+curl -X POST -H "Authorization: Bearer dev-admin-token" localhost:8787/admin/backfill   # reset backfill for the current season
+curl "localhost:8787/__scheduled?cron=*+*+*+*+*"     # per-minute cron: queues events, teams, leagues (see backfill.ts)
+# Let the backfill queue drain. The state machine waits ≥2 minutes in stage "events" before it queues matches.
+sleep 120
+curl "localhost:8787/__scheduled?cron=*+*+*+*+*"     # queues matches and awards for the mock event (TESTEVT)
+# While backfill_stage is "matches", keep triggering the cron until sync_runs go quiet; marking the season done
+# needs ≥10 minutes in that stage plus 5 minutes without backfill activity. Check progress:
+curl -H "Authorization: Bearer dev-admin-token" localhost:8787/admin/status
 ```
 
 Accounts need no OAuth apps locally: `dev:account` runs with `ENV_NAME=local`, which turns on a fixed dev

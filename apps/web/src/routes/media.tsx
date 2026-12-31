@@ -1,6 +1,6 @@
 import { isSeason } from "@ftcref/seasons";
 import { Hono } from "hono";
-import { isAdmin } from "../admin";
+import { isAdmin, sameSitePost, signedInUser } from "../admin";
 import type { Env } from "../env";
 import { imgurUrl, instagramUrl, parseMedia } from "../media";
 import { Layout, Table } from "../views/layout";
@@ -21,8 +21,23 @@ function Msg(props: { title: string; back: string }) {
   );
 }
 
-/** Public: submit an Imgur robot photo for a team; it shows after admin approval. */
+const SignIn = () => (
+  <Layout title="Sign in to submit photos">
+    <h1>Submit a robot photo</h1>
+    <p>
+      <a href="/login">Sign in</a> with Google or GitHub to submit a robot photo, then come back to the team
+      page.
+    </p>
+  </Layout>
+);
+
+/**
+ * Submitting needs a signed-in account. The team page can keep showing the form (it is cached and
+ * never reads the session); the post verifies the session for real.
+ */
 mediaRoutes.post("/teams/:n{[0-9]+}/photos", async (c) => {
+  if (!sameSitePost(c.req.raw.headers, new URL(c.req.url).origin)) return c.text("Forbidden", 403);
+  if (!(await signedInUser(c))) return c.html(<SignIn />, 401, noStore);
   const n = Number(c.req.param("n"));
   const back = `/teams/${n}`;
   const f = await c.req.parseBody();
